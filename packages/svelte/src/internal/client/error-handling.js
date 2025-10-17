@@ -53,9 +53,7 @@ export function invoke_error_boundary(error, effect) {
 			try {
 				/** @type {Boundary} */ (effect.b).error(error);
 				return;
-			} catch (e) {
-				error = e;
-			}
+			} catch {}
 		}
 
 		effect = effect.parent;
