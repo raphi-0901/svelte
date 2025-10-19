@@ -489,11 +489,10 @@ async function run_test_variant(
 					'Expected component to unmount and leave nothing behind after it was destroyed'
 				);
 
-				// uncaught errors like during template effects flush
+				// TODO: This seems useless, unhandledRejection is only triggered on the next task
+				// by which time the test has already finished and the next test resets it to null above
 				if (unhandled_rejection) {
-					if (!config.expect_unhandled_rejections) {
-						throw unhandled_rejection; // eslint-disable-line no-unsafe-finally
-					}
+					throw unhandled_rejection; // eslint-disable-line no-unsafe-finally
 				}
 			}
 		}
