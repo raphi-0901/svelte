@@ -1,4 +1,4 @@
-/** @import { EachItem, EachOutroGroup, EachState, Effect, EffectNodes, MaybeSource, Source, TemplateNode, TransitionManager, Value } from '#client' */
+/** @import { EachItem, EachState, Effect, EffectNodes, MaybeSource, Source, TemplateNode, TransitionManager, Value } from '#client' */
 /** @import { Batch } from '../../reactivity/batch.js'; */
 import {
 	EACH_INDEX_REACTIVE,
@@ -29,21 +29,19 @@ import {
 	block,
 	branch,
 	destroy_effect,
+	run_out_transitions,
+	pause_children,
 	pause_effect,
 	resume_effect
 } from '../../reactivity/effects.js';
 import { source, mutable_source, internal_set } from '../../reactivity/sources.js';
 import { array_from, is_array } from '../../../shared/utils.js';
-import { COMMENT_NODE, EFFECT_OFFSCREEN, INERT } from '#client/constants';
+import { COMMENT_NODE, INERT } from '#client/constants';
 import { queue_micro_task } from '../task.js';
 import { get } from '../../runtime.js';
 import { DEV } from 'esm-env';
 import { derived_safe_equal } from '../../reactivity/deriveds.js';
 import { current_batch } from '../../reactivity/batch.js';
-
-// When making substantive changes to this file, validate them with the each block stress test:
-// https://svelte.dev/playground/1972b2cf46564476ad8c8c6405b23b7b
-// This test also exists in this repo, as `packages/svelte/tests/manual/each-stress-test`
 
 /**
  * @param {any} _
@@ -57,7 +55,7 @@ export function index(_, i) {
  * Pause multiple effects simultaneously, and coordinate their
  * subsequent destruction. Used in each blocks
  * @param {EachState} state
- * @param {Effect[]} to_destroy
+ * @param {EachItem[]} to_destroy
  * @param {null | Node} controlled_anchor
  */
 function pause_effects(state, to_destroy, controlled_anchor) {
@@ -65,43 +63,18 @@ function pause_effects(state, to_destroy, controlled_anchor) {
 	var transitions = [];
 	var length = to_destroy.length;
 
-	/** @type {EachOutroGroup} */
-	var group;
-	var remaining = to_destroy.length;
-
 	for (var i = 0; i < length; i++) {
-		let effect = to_destroy[i];
-
-		pause_effect(
-			effect,
-			() => {
-				if (group) {
-					group.pending.delete(effect);
-					group.done.add(effect);
-
-					if (group.pending.size === 0) {
-						var groups = /** @type {Set<EachOutroGroup>} */ (state.outrogroups);
-
-						destroy_effects(array_from(group.done));
-						groups.delete(group);
-
-						if (groups.size === 0) {
-							state.outrogroups = null;
-						}
-					}
-				} else {
-					remaining -= 1;
-				}
-			},
-			false
-		);
+		pause_children(to_destroy[i].e, transitions, true);
 	}
 
-	if (remaining === 0) {
+	run_out_transitions(transitions, () => {
 		// If we're in a controlled each block (i.e. the block is the only child of an
 		// element), and we are removing all items, _and_ there are no out transitions,
 		// we can use the fast path — emptying the element and replacing the anchor
 		var fast_path = transitions.length === 0 && controlled_anchor !== null;
+
+		// TODO only destroy effects if no pending batch needs them. otherwise,
+		// just set `item.o` back to `false`
 
 		if (fast_path) {
 			var anchor = /** @type {Element} */ (controlled_anchor);
@@ -111,33 +84,25 @@ function pause_effects(state, to_destroy, controlled_anchor) {
 			parent_node.append(anchor);
 
 			state.items.clear();
+			link(state, to_destroy[0].prev, to_destroy[length - 1].next);
 		}
 
-		destroy_effects(to_destroy, !fast_path);
-	} else {
-		group = {
-			pending: new Set(to_destroy),
-			done: new Set()
-		};
+		for (var i = 0; i < length; i++) {
+			var item = to_destroy[i];
 
-		(state.outrogroups ??= new Set()).add(group);
-	}
+			if (!fast_path) {
+				state.items.delete(item.k);
+				link(state, item.prev, item.next);
+			}
+
+			destroy_effect(item.e, !fast_path);
+		}
+
+		if (state.first === to_destroy[0]) {
+			state.first = to_destroy[0].prev;
+		}
+	});
 }
-
-/**
- * @param {Effect[]} to_destroy
- * @param {boolean} remove_dom
- */
-function destroy_effects(to_destroy, remove_dom = true) {
-	// TODO only destroy effects if no pending batch needs them. otherwise,
-	// just re-add the `EFFECT_OFFSCREEN` flag
-	for (var i = 0; i < to_destroy.length; i++) {
-		destroy_effect(to_destroy[i], remove_dom);
-	}
-}
-
-/** @type {TemplateNode} */
-var offscreen_anchor;
 
 /**
  * @template V
@@ -155,7 +120,12 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 	/** @type {Map<any, EachItem>} */
 	var items = new Map();
 
+	/** @type {EachItem | null} */
+	var first = null;
+
 	var is_controlled = (flags & EACH_IS_CONTROLLED) !== 0;
+	var is_reactive_value = (flags & EACH_ITEM_REACTIVE) !== 0;
+	var is_reactive_index = (flags & EACH_INDEX_REACTIVE) !== 0;
 
 	if (is_controlled) {
 		var parent_node = /** @type {Element} */ (node);
@@ -169,7 +139,7 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 		hydrate_next();
 	}
 
-	/** @type {Effect | null} */
+	/** @type {{ fragment: DocumentFragment | null, effect: Effect } | null} */
 	var fallback = null;
 
 	// TODO: ideally we could use derived for runes mode but because of the ability
@@ -187,19 +157,20 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 	var first_run = true;
 
 	function commit() {
-		state.fallback = fallback;
 		reconcile(state, array, anchor, flags, get_key);
 
 		if (fallback !== null) {
 			if (array.length === 0) {
-				if ((fallback.f & EFFECT_OFFSCREEN) === 0) {
-					resume_effect(fallback);
+				if (fallback.fragment) {
+					anchor.before(fallback.fragment);
+					fallback.fragment = null;
 				} else {
-					fallback.f ^= EFFECT_OFFSCREEN;
-					move(fallback, null, anchor);
+					resume_effect(fallback.effect);
 				}
+
+				effect.first = fallback.effect;
 			} else {
-				pause_effect(fallback, () => {
+				pause_effect(fallback.effect, () => {
 					// TODO only null out if no pending batch needs it,
 					// otherwise re-add `fallback.fragment` and move the
 					// effect into it
@@ -231,9 +202,10 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 
 		var keys = new Set();
 		var batch = /** @type {Batch} */ (current_batch);
+		var prev = null;
 		var defer = should_defer_append();
 
-		for (var index = 0; index < length; index += 1) {
+		for (var i = 0; i < length; i += 1) {
 			if (
 				hydrating &&
 				hydrate_node.nodeType === COMMENT_NODE &&
@@ -246,33 +218,46 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 				set_hydrating(false);
 			}
 
-			var value = array[index];
-			var key = get_key(value, index);
+			var value = array[i];
+			var key = get_key(value, i);
 
 			var item = first_run ? null : items.get(key);
 
 			if (item) {
 				// update before reconciliation, to trigger any async updates
-				if (item.v) internal_set(item.v, value);
-				if (item.i) internal_set(item.i, index);
+				if (is_reactive_value) {
+					internal_set(item.v, value);
+				}
+
+				if (is_reactive_index) {
+					internal_set(/** @type {Value<number>} */ (item.i), i);
+				}
 
 				if (defer) {
 					batch.skipped_effects.delete(item.e);
 				}
 			} else {
 				item = create_item(
-					items,
-					first_run ? anchor : (offscreen_anchor ??= create_text()),
+					first_run ? anchor : null,
+					prev,
 					value,
 					key,
-					index,
+					i,
 					render_fn,
 					flags,
 					get_collection
 				);
 
-				if (!first_run) {
-					item.e.f |= EFFECT_OFFSCREEN;
+				if (first_run) {
+					item.o = true;
+
+					if (prev === null) {
+						first = item;
+					} else {
+						prev.next = item;
+					}
+
+					prev = item;
 				}
 
 				items.set(key, item);
@@ -283,10 +268,19 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 
 		if (length === 0 && fallback_fn && !fallback) {
 			if (first_run) {
-				fallback = branch(() => fallback_fn(anchor));
+				fallback = {
+					fragment: null,
+					effect: branch(() => fallback_fn(anchor))
+				};
 			} else {
-				fallback = branch(() => fallback_fn((offscreen_anchor ??= create_text())));
-				fallback.f |= EFFECT_OFFSCREEN;
+				var fragment = document.createDocumentFragment();
+				var target = create_text();
+				fragment.append(target);
+
+				fallback = {
+					fragment,
+					effect: branch(() => fallback_fn(target))
+				};
 			}
 		}
 
@@ -327,7 +321,7 @@ export function each(node, flags, get_collection, get_key, render_fn, fallback_f
 	});
 
 	/** @type {EachState} */
-	var state = { effect, flags, items, outrogroups: null, fallback };
+	var state = { effect, flags, items, first };
 
 	first_run = false;
 
@@ -351,21 +345,21 @@ function reconcile(state, array, anchor, flags, get_key) {
 
 	var length = array.length;
 	var items = state.items;
-	var current = state.effect.first;
+	var current = state.first;
 
-	/** @type {undefined | Set<Effect>} */
+	/** @type {undefined | Set<EachItem>} */
 	var seen;
 
-	/** @type {Effect | null} */
+	/** @type {EachItem | null} */
 	var prev = null;
 
-	/** @type {undefined | Set<Effect>} */
+	/** @type {undefined | Set<EachItem>} */
 	var to_animate;
 
-	/** @type {Effect[]} */
+	/** @type {EachItem[]} */
 	var matched = [];
 
-	/** @type {Effect[]} */
+	/** @type {EachItem[]} */
 	var stashed = [];
 
 	/** @type {V} */
@@ -374,8 +368,8 @@ function reconcile(state, array, anchor, flags, get_key) {
 	/** @type {any} */
 	var key;
 
-	/** @type {Effect | undefined} */
-	var effect;
+	/** @type {EachItem | undefined} */
+	var item;
 
 	/** @type {number} */
 	var i;
@@ -384,13 +378,13 @@ function reconcile(state, array, anchor, flags, get_key) {
 		for (i = 0; i < length; i += 1) {
 			value = array[i];
 			key = get_key(value, i);
-			effect = /** @type {EachItem} */ (items.get(key)).e;
+			item = /** @type {EachItem} */ (items.get(key));
 
 			// offscreen == coming in now, no animation in that case,
 			// else this would happen https://github.com/sveltejs/svelte/issues/17181
-			if ((effect.f & EFFECT_OFFSCREEN) === 0) {
-				effect.nodes?.a?.measure();
-				(to_animate ??= new Set()).add(effect);
+			if (item.o) {
+				item.e.nodes?.a?.measure();
+				(to_animate ??= new Set()).add(item);
 			}
 		}
 	}
@@ -399,53 +393,38 @@ function reconcile(state, array, anchor, flags, get_key) {
 		value = array[i];
 		key = get_key(value, i);
 
-		effect = /** @type {EachItem} */ (items.get(key)).e;
+		item = /** @type {EachItem} */ (items.get(key));
 
-		if (state.outrogroups !== null) {
-			for (const group of state.outrogroups) {
-				group.pending.delete(effect);
-				group.done.delete(effect);
-			}
+		state.first ??= item;
+
+		if (!item.o) {
+			item.o = true;
+
+			var next = prev ? prev.next : current;
+
+			link(state, prev, item);
+			link(state, item, next);
+
+			move(item, next, anchor);
+			prev = item;
+
+			matched = [];
+			stashed = [];
+
+			current = prev.next;
+			continue;
 		}
 
-		if ((effect.f & EFFECT_OFFSCREEN) !== 0) {
-			effect.f ^= EFFECT_OFFSCREEN;
-
-			if (effect === current) {
-				move(effect, null, anchor);
-			} else {
-				var next = prev ? prev.next : current;
-
-				if (effect === state.effect.last) {
-					state.effect.last = effect.prev;
-				}
-
-				if (effect.prev) effect.prev.next = effect.next;
-				if (effect.next) effect.next.prev = effect.prev;
-				link(state, prev, effect);
-				link(state, effect, next);
-
-				move(effect, next, anchor);
-				prev = effect;
-
-				matched = [];
-				stashed = [];
-
-				current = prev.next;
-				continue;
-			}
-		}
-
-		if ((effect.f & INERT) !== 0) {
-			resume_effect(effect);
+		if ((item.e.f & INERT) !== 0) {
+			resume_effect(item.e);
 			if (is_animated) {
-				effect.nodes?.a?.unfix();
-				(to_animate ??= new Set()).delete(effect);
+				item.e.nodes?.a?.unfix();
+				(to_animate ??= new Set()).delete(item);
 			}
 		}
 
-		if (effect !== current) {
-			if (seen !== undefined && seen.has(effect)) {
+		if (item !== current) {
+			if (seen !== undefined && seen.has(item)) {
 				if (matched.length < stashed.length) {
 					// more efficient to move later items to the front
 					var start = stashed[0];
@@ -476,14 +455,14 @@ function reconcile(state, array, anchor, flags, get_key) {
 					stashed = [];
 				} else {
 					// more efficient to move earlier items to the back
-					seen.delete(effect);
-					move(effect, current, anchor);
+					seen.delete(item);
+					move(item, current, anchor);
 
-					link(state, effect.prev, effect.next);
-					link(state, effect, prev === null ? state.effect.first : prev.next);
-					link(state, prev, effect);
+					link(state, item.prev, item.next);
+					link(state, item, prev === null ? state.first : prev.next);
+					link(state, prev, item);
 
-					prev = effect;
+					prev = item;
 				}
 
 				continue;
@@ -492,8 +471,12 @@ function reconcile(state, array, anchor, flags, get_key) {
 			matched = [];
 			stashed = [];
 
-			while (current !== null && current !== effect) {
-				(seen ??= new Set()).add(current);
+			while (current !== null && current !== item) {
+				// If the each block isn't inert and an item has an effect that is already inert,
+				// skip over adding it to our seen Set as the item is already being handled
+				if ((current.e.f & INERT) === 0) {
+					(seen ??= new Set()).add(current);
+				}
 				stashed.push(current);
 				current = current.next;
 			}
@@ -501,62 +484,42 @@ function reconcile(state, array, anchor, flags, get_key) {
 			if (current === null) {
 				continue;
 			}
+
+			item = current;
 		}
 
-		if ((effect.f & EFFECT_OFFSCREEN) === 0) {
-			matched.push(effect);
-		}
-
-		prev = effect;
-		current = effect.next;
+		matched.push(item);
+		prev = item;
+		current = item.next;
 	}
 
-	if (state.outrogroups !== null) {
-		for (const group of state.outrogroups) {
-			if (group.pending.size === 0) {
-				destroy_effects(array_from(group.done));
-				state.outrogroups?.delete(group);
-			}
-		}
-
-		if (state.outrogroups.size === 0) {
-			state.outrogroups = null;
-		}
-	}
+	let has_offscreen_items = items.size > length;
 
 	if (current !== null || seen !== undefined) {
-		/** @type {Effect[]} */
-		var to_destroy = [];
-
-		if (seen !== undefined) {
-			for (effect of seen) {
-				if ((effect.f & INERT) === 0) {
-					to_destroy.push(effect);
-				}
-			}
-		}
+		var to_destroy = seen === undefined ? [] : array_from(seen);
 
 		while (current !== null) {
 			// If the each block isn't inert, then inert effects are currently outroing and will be removed once the transition is finished
-			if ((current.f & INERT) === 0 && current !== state.fallback) {
+			if ((current.e.f & INERT) === 0) {
 				to_destroy.push(current);
 			}
-
 			current = current.next;
 		}
 
 		var destroy_length = to_destroy.length;
+
+		has_offscreen_items = items.size - destroy_length > length;
 
 		if (destroy_length > 0) {
 			var controlled_anchor = (flags & EACH_IS_CONTROLLED) !== 0 && length === 0 ? anchor : null;
 
 			if (is_animated) {
 				for (i = 0; i < destroy_length; i += 1) {
-					to_destroy[i].nodes?.a?.measure();
+					to_destroy[i].e.nodes?.a?.measure();
 				}
 
 				for (i = 0; i < destroy_length; i += 1) {
-					to_destroy[i].nodes?.a?.fix();
+					to_destroy[i].e.nodes?.a?.fix();
 				}
 			}
 
@@ -564,11 +527,23 @@ function reconcile(state, array, anchor, flags, get_key) {
 		}
 	}
 
+	// Append offscreen items at the end
+	if (has_offscreen_items) {
+		for (const item of items.values()) {
+			if (!item.o) {
+				link(state, prev, item);
+				prev = item;
+			}
+		}
+	}
+
+	state.effect.last = prev && prev.e;
+
 	if (is_animated) {
 		queue_micro_task(() => {
 			if (to_animate === undefined) return;
-			for (effect of to_animate) {
-				effect.nodes?.a?.apply();
+			for (item of to_animate) {
+				item.e.nodes?.a?.apply();
 			}
 		});
 	}
@@ -576,8 +551,8 @@ function reconcile(state, array, anchor, flags, get_key) {
 
 /**
  * @template V
- * @param {Map<any, EachItem>} items
- * @param {Node} anchor
+ * @param {Node | null} anchor
+ * @param {EachItem | null} prev
  * @param {V} value
  * @param {unknown} key
  * @param {number} index
@@ -586,81 +561,96 @@ function reconcile(state, array, anchor, flags, get_key) {
  * @param {() => V[]} get_collection
  * @returns {EachItem}
  */
-function create_item(items, anchor, value, key, index, render_fn, flags, get_collection) {
-	var v =
-		(flags & EACH_ITEM_REACTIVE) !== 0
-			? (flags & EACH_ITEM_IMMUTABLE) === 0
-				? mutable_source(value, false, false)
-				: source(value)
-			: null;
+function create_item(anchor, prev, value, key, index, render_fn, flags, get_collection) {
+	var reactive = (flags & EACH_ITEM_REACTIVE) !== 0;
+	var mutable = (flags & EACH_ITEM_IMMUTABLE) === 0;
 
-	var i = (flags & EACH_INDEX_REACTIVE) !== 0 ? source(index) : null;
+	var v = reactive ? (mutable ? mutable_source(value, false, false) : source(value)) : value;
+	var i = (flags & EACH_INDEX_REACTIVE) === 0 ? index : source(index);
 
-	if (DEV && v) {
+	if (DEV && reactive) {
 		// For tracing purposes, we need to link the source signal we create with the
 		// collection + index so that tracing works as intended
-		v.trace = () => {
+		/** @type {Value} */ (v).trace = () => {
+			var collection_index = typeof i === 'number' ? index : i.v;
 			// eslint-disable-next-line @typescript-eslint/no-unused-expressions
-			get_collection()[i?.v ?? index];
+			get_collection()[collection_index];
 		};
 	}
 
-	return {
-		v,
+	/** @type {EachItem} */
+	var item = {
 		i,
-		e: branch(() => {
-			render_fn(anchor, v ?? value, i ?? index, get_collection);
-
-			return () => {
-				items.delete(key);
-			};
-		})
+		v,
+		k: key,
+		// @ts-expect-error
+		e: null,
+		o: false,
+		prev,
+		next: null
 	};
+
+	if (anchor === null) {
+		var fragment = document.createDocumentFragment();
+		fragment.append((anchor = create_text()));
+	}
+
+	item.e = branch(() => render_fn(/** @type {Node} */ (anchor), v, i, get_collection));
+
+	if (prev !== null) {
+		// we only need to set `prev.next = item`, because
+		// `item.prev = prev` was set on initialization.
+		// the effects themselves are already linked
+		prev.next = item;
+	}
+
+	return item;
 }
 
 /**
- * @param {Effect} effect
- * @param {Effect | null} next
+ * @param {EachItem} item
+ * @param {EachItem | null} next
  * @param {Text | Element | Comment} anchor
  */
-function move(effect, next, anchor) {
-	if (!effect.nodes) return;
+function move(item, next, anchor) {
+	if (!item.e.nodes) return;
 
-	var node = effect.nodes.start;
-	var end = effect.nodes.end;
+	var end = item.next ? /** @type {EffectNodes} */ (item.next.e.nodes).start : anchor;
 
-	var dest =
-		next && (next.f & EFFECT_OFFSCREEN) === 0
-			? /** @type {EffectNodes} */ (next.nodes).start
-			: anchor;
+	var dest = next ? /** @type {EffectNodes} */ (next.e.nodes).start : anchor;
+	var node = /** @type {TemplateNode} */ (item.e.nodes.start);
 
-	while (node !== null) {
+	while (node !== null && node !== end) {
 		var next_node = /** @type {TemplateNode} */ (get_next_sibling(node));
 		dest.before(node);
-
-		if (node === end) {
-			return;
-		}
-
 		node = next_node;
 	}
 }
 
 /**
  * @param {EachState} state
- * @param {Effect | null} prev
- * @param {Effect | null} next
+ * @param {EachItem | null} prev
+ * @param {EachItem | null} next
  */
 function link(state, prev, next) {
 	if (prev === null) {
-		state.effect.first = next;
+		state.first = next;
+		state.effect.first = next && next.e;
 	} else {
+		if (prev.e.next) {
+			prev.e.next.prev = null;
+		}
+
 		prev.next = next;
+		prev.e.next = next && next.e;
 	}
 
-	if (next === null) {
-		state.effect.last = prev;
-	} else {
+	if (next !== null) {
+		if (next.e.prev) {
+			next.e.prev.next = null;
+		}
+
 		next.prev = prev;
+		next.e.prev = prev && prev.e;
 	}
 }

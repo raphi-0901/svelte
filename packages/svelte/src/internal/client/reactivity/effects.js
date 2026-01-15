@@ -590,11 +590,17 @@ export function pause_effect(effect, callback, destroy = true) {
 
 	pause_children(effect, transitions, true);
 
-	var fn = () => {
+	run_out_transitions(transitions, () => {
 		if (destroy) destroy_effect(effect);
 		if (callback) callback();
-	};
+	});
+}
 
+/**
+ * @param {TransitionManager[]} transitions
+ * @param {() => void} fn
+ */
+export function run_out_transitions(transitions, fn) {
 	var remaining = transitions.length;
 	if (remaining > 0) {
 		var check = () => --remaining || fn();
@@ -611,7 +617,7 @@ export function pause_effect(effect, callback, destroy = true) {
  * @param {TransitionManager[]} transitions
  * @param {boolean} local
  */
-function pause_children(effect, transitions, local) {
+export function pause_children(effect, transitions, local) {
 	if ((effect.f & INERT) !== 0) return;
 	effect.f ^= INERT;
 

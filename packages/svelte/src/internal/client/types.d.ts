@@ -72,11 +72,6 @@ export type TemplateNode = Text | Element | Comment;
 
 export type Dom = TemplateNode | TemplateNode[];
 
-export type EachOutroGroup = {
-	pending: Set<Effect>;
-	done: Set<Effect>;
-};
-
 export type EachState = {
 	/** the each block effect */
 	effect: Effect;
@@ -84,19 +79,23 @@ export type EachState = {
 	flags: number;
 	/** a key -> item lookup */
 	items: Map<any, EachItem>;
-	/** all outro groups that this item is a part of */
-	outrogroups: Set<EachOutroGroup> | null;
-	/** `{:else}` effect */
-	fallback: Effect | null;
+	/** head of the linked list of items */
+	first: EachItem | null;
 };
 
 export type EachItem = {
-	/** value */
-	v: Source<any> | null;
-	/** index */
-	i: Source<number> | null;
 	/** effect */
 	e: Effect;
+	/** item */
+	v: any | Source<any>;
+	/** index */
+	i: number | Source<number>;
+	/** key */
+	k: unknown;
+	/** true if onscreen */
+	o: boolean;
+	prev: EachItem | null;
+	next: EachItem | null;
 };
 
 export interface TransitionManager {
